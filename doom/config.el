@@ -61,6 +61,9 @@
   (dolist (file (org-agenda-files t))
     (when (file-readable-p file)
       (with-current-buffer (find-file-noselect file)
+        (when (and (not (buffer-modified-p))
+                   (not (verify-visited-file-modtime (current-buffer))))
+          (revert-buffer :ignore-auto :noconfirm))
         (org-element-cache-reset)))))
 (advice-add #'org-agenda :before #'my/org-agenda-reset-file-caches)
 
@@ -195,3 +198,6 @@ A missing formatter or invalid source must not prevent saving."
 
 ;; Remove completed tasks whose scheduled date is at least a week old.
 (load! "org-tasks-cleanup")
+
+;; Manage Google Calendar sync from Emacs.
+(load! "herdr-calendar")

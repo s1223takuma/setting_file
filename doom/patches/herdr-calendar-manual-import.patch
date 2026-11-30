@@ -1,0 +1,339 @@
+--- a/herdr-calendar/src/main.rs
++++ b/herdr-calendar/src/main.rs
+@@ -75,7 +75,7 @@
+                 .context("usage: herdr-cal calendar-name <name>")?;
+             sync_engine::rename_calendar(&name)
+         }
+-        "calendars" => sync_engine::list_calendars(),
++        "calendars" => sync_engine::list_calendars(env::args().nth(2).as_deref() == Some("--json")),
+         "calendar-add" => {
+             let name = env::args()
+                 .nth(2)
+@@ -88,6 +88,17 @@
+                 .context("usage: herdr-cal calendar-remove <name-or-id>")?;
+             sync_engine::remove_calendar(&name)
+         }
++        "calendar-import" => {
++            let name = env::args()
++                .nth(2)
++                .context("usage: herdr-cal calendar-import <name-or-id> <on|off>")?;
++            let enabled = match env::args().nth(3).as_deref() {
++                Some("on") => true,
++                Some("off") => false,
++                _ => bail!("usage: herdr-cal calendar-import <name-or-id> <on|off>"),
++            };
++            sync_engine::set_calendar_import(&name, enabled)
++        }
+         "calendar-default" => {
+             let name = env::args()
+                 .nth(2)
+--- a/herdr-calendar/src/sync_engine.rs
++++ b/herdr-calendar/src/sync_engine.rs
+@@ -44,6 +44,8 @@
+     category: Option<String>,
+     #[serde(default)]
+     is_default: bool,
++    #[serde(default)]
++    import_unmanaged: bool,
+ }
+ 
+ #[derive(Clone, Deserialize)]
+@@ -73,6 +75,8 @@
+     status: String,
+     #[serde(default, rename = "eventType")]
+     event_type: String,
++    #[serde(default, rename = "recurringEventId")]
++    recurring_event_id: Option<String>,
+     #[serde(default)]
+     start: EventDate,
+     end: Option<EventDate>,
+@@ -153,6 +157,7 @@
+             name: "Herdr TODO".into(),
+             category: None,
+             is_default: true,
++            import_unmanaged: false,
+         });
+     }
+     let mut remote_items = Vec::new();
+@@ -202,9 +207,8 @@
+             }
+         }
+     }
+-    // This is a dedicated calendar created and owned by Herdr. Import every
+-    // event in it, including events created manually in Google Calendar. Other
+-    // calendars are never listed or modified by this sync engine.
++    // Keep every configured calendar in the lookup. Unlinked events are
++    // imported only when should_import_event allows their calendar.
+     let mut remote_by_id: HashMap<String, Event> = remote_items
+         .into_iter()
+         .map(|event| {
+@@ -559,7 +563,7 @@
+     let mut imported_signatures = todos.iter().map(todo_signature).collect::<HashSet<_>>();
+     for event in remote_by_id
+         .values()
+-        .filter(|event| event.status != "cancelled" && is_managed_event(event))
++        .filter(|event| should_import_event(event, &state.calendars))
+     {
+         let Some(due) = event_date(event) else {
+             continue;
+@@ -798,7 +802,7 @@
+     Ok(())
+ }
+ 
+-pub fn list_calendars() -> Result<()> {
++pub fn list_calendars(json_output: bool) -> Result<()> {
+     let mut token = refreshed_token()?;
+     let response: CalendarListResponse = api_json(
+         "GET",
+@@ -807,7 +811,27 @@
+         None,
+     )?;
+     let state = load_state();
+-    for calendar in response.items {
++    let calendars = include_configured_calendars(response.items, &state.calendars);
++    if json_output {
++        let entries = calendars
++            .iter()
++            .map(|calendar| {
++                let binding = state.calendars.iter().find(|item| item.id == calendar.id);
++                json!({
++                    "id": calendar.id,
++                    "name": calendar.summary,
++                    "access_role": calendar.access_role,
++                    "configured": binding.is_some(),
++                    "category": binding.and_then(|item| item.category.as_deref()),
++                    "is_default": binding.is_some_and(|item| item.is_default),
++                    "import_unmanaged": binding.is_some_and(|item| item.import_unmanaged)
++                })
++            })
++            .collect::<Vec<_>>();
++        println!("{}", serde_json::to_string(&entries)?);
++        return Ok(());
++    }
++    for calendar in calendars {
+         let binding = state.calendars.iter().find(|item| item.id == calendar.id);
+         let marker = if binding.is_some() { "✓" } else { " " };
+         let category = binding
+@@ -819,14 +843,35 @@
+         } else {
+             ""
+         };
++        let import = if binding.is_some_and(|item| item.import_unmanaged) {
++            " [Google新規予定を取り込む]"
++        } else {
++            ""
++        };
+         println!(
+-            "{marker} {}{category}{default}\n    {}",
++            "{marker} {}{category}{default}{import}\n    {}",
+             calendar.summary, calendar.id
+         );
+     }
+     Ok(())
+ }
+ 
++fn include_configured_calendars(
++    mut available: Vec<CalendarListEntry>,
++    configured: &[CalendarBinding],
++) -> Vec<CalendarListEntry> {
++    for binding in configured {
++        if !available.iter().any(|entry| entry.id == binding.id) {
++            available.push(CalendarListEntry {
++                id: binding.id.clone(),
++                summary: binding.name.clone(),
++                access_role: "unknown".into(),
++            });
++        }
++    }
++    available
++}
++
+ pub fn add_calendar(query: &str, category: Option<&str>) -> Result<()> {
+     let _lock = SyncLock::acquire()?;
+     let entry = resolve_calendar(query)?;
+@@ -844,6 +889,7 @@
+             name: entry.summary.clone(),
+             category: category.map(str::to_string),
+             is_default,
++            import_unmanaged: false,
+         });
+     }
+     state.version = STATE_VERSION;
+@@ -856,6 +902,24 @@
+     Ok(())
+ }
+ 
++pub fn set_calendar_import(query: &str, enabled: bool) -> Result<()> {
++    let _lock = SyncLock::acquire()?;
++    let mut state = load_state();
++    let binding = state
++        .calendars
++        .iter_mut()
++        .find(|item| item.id == query || item.name == query)
++        .with_context(|| format!("configured calendar not found: {query}"))?;
++    binding.import_unmanaged = enabled;
++    let name = binding.name.clone();
++    save_state(&state)?;
++    println!(
++        "{name}: Googleで作成した新規予定の取り込みを{}にしました。",
++        if enabled { "オン" } else { "オフ" }
++    );
++    Ok(())
++}
++
+ pub fn remove_calendar(query: &str) -> Result<()> {
+     let _lock = SyncLock::acquire()?;
+     let mut state = load_state();
+@@ -893,6 +957,7 @@
+             name: entry.summary,
+             category: None,
+             is_default: false,
++            import_unmanaged: false,
+         });
+     }
+     for item in &mut state.calendars {
+@@ -1235,6 +1300,28 @@
+         .get("herdrTodo")
+         .map(String::as_str)
+         == Some("true")
++}
++
++fn should_import_event(event: &Event, calendars: &[CalendarBinding]) -> bool {
++    if event.status == "cancelled" {
++        return false;
++    }
++    if is_managed_event(event) {
++        return true;
++    }
++    // Google expands recurring events into up to a year of instances.  Wait
++    // for explicit recurrence support instead of creating a task per instance.
++    if event.recurring_event_id.is_some()
++        || !matches!(
++            event.event_type.as_str(),
++            "" | "default" | "focusTime" | "outOfOffice"
++        )
++    {
++        return false;
++    }
++    calendars.iter().any(|binding| {
++        binding.import_unmanaged && event_calendar_id(event) == Some(binding.id.as_str())
++    })
+ }
+ 
+ fn record(todo: &GlobalTodo, event: &Event) -> SyncRecord {
+@@ -1505,7 +1592,7 @@
+     }
+ 
+     #[test]
+-    fn does_not_import_unmanaged_calendar_events() {
++    fn imports_manual_events_only_from_opted_in_calendars() {
+         let event: Event = serde_json::from_value(json!({
+             "id": "personal-event",
+             "summary": "個人の予定",
+@@ -1513,13 +1600,72 @@
+             "status": "confirmed",
+             "eventType": "default",
+             "start": {"date": "2026-08-25"},
+-            "end": {"date": "2026-08-26"}
++            "end": {"date": "2026-08-26"},
++            "extendedProperties": {"private": {"_herdrCalendarId": "calendar-a"}}
+         }))
+         .unwrap();
+-        assert!(!is_managed_event(&event));
++        let mut binding = CalendarBinding {
++            id: "calendar-b".into(),
++            name: "Other".into(),
++            category: None,
++            is_default: false,
++            import_unmanaged: true,
++        };
++        assert!(!should_import_event(&event, &[binding.clone()]));
++        binding.id = "calendar-a".into();
++        binding.import_unmanaged = false;
++        assert!(!should_import_event(&event, &[binding.clone()]));
++        binding.import_unmanaged = true;
++        assert!(should_import_event(&event, &[binding]));
++    }
++
++    #[test]
++    fn old_calendar_bindings_do_not_enable_manual_import() {
++        let binding: CalendarBinding = serde_json::from_value(json!({
++            "id": "calendar-a", "name": "Existing", "category": null,
++            "is_default": true
++        }))
++        .unwrap();
++        assert!(!binding.import_unmanaged);
+     }
+ 
+     #[test]
++    fn configured_calendar_remains_manageable_when_not_listed_by_google() {
++        let binding = CalendarBinding {
++            id: "missing".into(),
++            name: "Herdr TODO".into(),
++            category: None,
++            is_default: false,
++            import_unmanaged: false,
++        };
++        let calendars = include_configured_calendars(Vec::new(), &[binding]);
++        assert_eq!(calendars.len(), 1);
++        assert_eq!(calendars[0].id, "missing");
++        assert_eq!(calendars[0].access_role, "unknown");
++    }
++
++    #[test]
++    fn recurring_instances_are_not_imported_as_separate_tasks() {
++        let event: Event = serde_json::from_value(json!({
++            "id": "recurring-instance",
++            "status": "confirmed",
++            "eventType": "default",
++            "recurringEventId": "parent",
++            "start": {"date": "2026-08-25"},
++            "extendedProperties": {"private": {"_herdrCalendarId": "calendar-a"}}
++        }))
++        .unwrap();
++        let binding = CalendarBinding {
++            id: "calendar-a".into(),
++            name: "Calendar".into(),
++            category: None,
++            is_default: false,
++            import_unmanaged: true,
++        };
++        assert!(!should_import_event(&event, &[binding]));
++    }
++
++    #[test]
+     fn does_not_send_immutable_event_type_when_updating() {
+         let todo =
+             GlobalTodo::parse(0, "- [ ] [TYPE:away] [TIME:13:00-14:00] 外出 2026-08-25").unwrap();
+--- a/herdr-calendar/SPEC.md
++++ b/herdr-calendar/SPEC.md
+@@ -2,7 +2,7 @@
+ 
+ Global Todoの既定ファイルは`~/org/tasks.org`とし、`HERDR_TODO_GLOBAL_PATH`で上書きできる。Localの`TODO.md`は同期対象外のまま維持する。
+ 
+-- Google側は専用の第二カレンダー`Herdr TODO`だけを使う
++- Google側は明示的に選択したカレンダーを使い、初期設定では専用の`Herdr TODO`カレンダーを作る
+ - Global TODOの期限付きタスクを終日イベントとして同期する
+ - `[TIME:13:00-14:30]`があるタスクは指定時間のイベントとして同期する
+ - `[END:2026-09-18]`があるタスクは開始日から終了日までの複数日イベントとして同期する
+@@ -10,8 +10,9 @@
+ - `[GCAL:<event-id>]`でTODOとイベントを1対1に対応付ける
+ - 本文・期限・カテゴリ・完了状態を双方向同期する
+ - 完了TODOはCalendarから削除せず、`✓`付きタイトルと完了色で残す
+-- Calendarで作成した専用カレンダーの予定はGlobal TODOへ取り込む
+-- Herdrの印が付いていない手作業作成イベントも、専用カレンダー内なら取り込む
++- Googleで新規作成した予定は、`calendar-import <name-or-id> on`で明示的に有効化したカレンダーからGlobal TODOへ取り込む
++- 初期状態では新規予定の取り込みはオフ。既存のHerdr管理予定の双方向同期は継続する
++- 繰り返し予定の展開インスタンスはタスク増殖を避けるため、新規取り込み対象外とする
+ - Global TODOを削除すると対応するGoogleイベントを削除する
+ - Googleイベントを削除すると対応するGlobal TODOを削除する
+ - 期限を解除したTODOはCalendar連携を解除し、対応イベントを削除する
+@@ -56,6 +57,8 @@
+ 
+ 自動同期は`herdr-cal auto-install`で有効化し、Global TODO変更時と60秒ごとに実行する。`herdr-cal auto-remove`で解除できる。専用カレンダー名は`herdr-cal calendar-name <新しい名前>`で変更する。
+ 
++`herdr-cal calendars --json`はEmacsの対話UI向けに登録状態と新規取り込み設定を返す。`herdr-cal calendar-import <name-or-id> on|off`でカレンダーごとにGoogleで新規作成した予定の取り込みを切り替える。既存の同期対象を勝手に取り込み対象へ変更しない。
++
+ 複数カレンダーは`herdr-cal calendars`で一覧を表示し、`calendar-add <name-or-id> [category]`で追加する。`calendar-default`で未分類TODOの送信先を選び、`calendar-remove`は同期対象から外すだけでGoogle上の予定を削除しない。
+ 
+ ## 競合判定
