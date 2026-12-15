@@ -80,7 +80,7 @@
   :group 'my/dashboard)
 
 (defcustom my/dashboard-category-filter nil
-  "DashboardのToday欄へ表示するカテゴリー。nilならすべて表示する。"
+  "DashboardのTasks欄へ表示するカテゴリー。nilならすべて表示する。"
   :type '(choice (const :tag "All categories" nil) string)
   :group 'my/dashboard)
 
@@ -166,17 +166,13 @@
   "Org設定から(all-keywords . done-keywords)を作る。"
   (let (all done)
     (dolist (sequence org-todo-keywords)
-      (let ((after-separator nil))
-        (dolist (item (cdr sequence))
-          (cond
-           ((equal item "|")
-            (setq after-separator t))
-           ((stringp item)
-            ;; `TODO(t)'のような高速選択keyを除いた状態名だけを使う。
-            (let ((keyword (replace-regexp-in-string "(.*\\'" "" item)))
-              (push keyword all)
-              (when after-separator
-                (push keyword done))))))))
+      (let* ((keywords (cdr sequence))
+             (separator (member "|" keywords))
+             (names (org-remove-keyword-keys (remove "|" keywords))))
+        (setq all (append all names)
+              done (append done (if separator
+                                    (org-remove-keyword-keys (cdr separator))
+                                  (last names))))))
     (cons (delete-dups all) (delete-dups done))))
 
 (defun my/dashboard--scan-agenda-entries ()
@@ -228,7 +224,8 @@ Orgの構文cacheを作らず、Herdrによる外部更新やOrg hookとも競�
                            (looking-at-p org-planning-line-re))
                   (let ((planning-end (line-end-position)))
                     (while (re-search-forward
-                            "\\_<\\(DEADLINE\\|SCHEDULED\\):[ \t]*[<[]\\([0-9-]+\\)"
+                            (concat "\\_<\\(DEADLINE\\|SCHEDULED\\):[ \t]*\\("
+                                    org-ts-regexp "\\)")
                             planning-end t)
                       (if (equal (match-string-no-properties 1) "DEADLINE")
                           (setq deadline (match-string-no-properties 2))
@@ -419,12 +416,48 @@ Orgの構文cacheを作らず、Herdrによる外部更新やOrg hookとも競�
   (define-key org-mode-map (kbd "C-d") #'org-deadline)
   (define-key org-mode-map (kbd "C-c c") #'my/dashboard-set-org-category))
 
+(defun my/org-todo-planning-stamp (&optional point)
+  "Return the deadline at POINT or the scheduled stamp when no deadline exists."
+  (or (org-entry-get point "DEADLINE")
+      (org-entry-get point "SCHEDULED")))
+
+(defun my/org-todo-date-label (stamp &optional short)
+  "Format STAMP with its time, when present. SHORT omits the year."
+  (if stamp
+      (format-time-string
+       (concat (if short "%m/%d" "%Y-%m-%d")
+               (when (string-match-p "[0-9]:[0-9][0-9]" stamp) " %H:%M"))
+       (org-time-string-to-time stamp))
+    "—"))
+
+(defun my/org-todo-compare-dates (left right)
+  "Compare the planning dates of agenda entries LEFT and RIGHT."
+  (let* ((left-marker (get-text-property 0 'org-marker left))
+         (right-marker (get-text-property 0 'org-marker right))
+         (left-stamp (and left-marker (my/org-todo-planning-stamp left-marker)))
+         (right-stamp (and right-marker (my/org-todo-planning-stamp right-marker))))
+    (cond
+     ((not left-stamp) (when right-stamp 1))
+     ((not right-stamp) -1)
+     (t
+      (let ((left-time (org-time-string-to-time left-stamp))
+            (right-time (org-time-string-to-time right-stamp)))
+        (cond ((time-less-p left-time right-time) -1)
+              ((time-less-p right-time left-time) 1)))))))
+
+(defun my/org-todo-agenda-date ()
+  "Return the date to display beside the current Org TODO."
+  (my/org-todo-date-label (my/org-todo-planning-stamp)))
+
 (with-eval-after-load 'org-agenda
   ;; AgendaでもHerdrと共通のCATEGORYを左側へ表示する。
   (setf (alist-get 'agenda org-agenda-prefix-format)
         " %i %-12:c%?-12t% s")
   (setf (alist-get 'todo org-agenda-prefix-format)
-        " %i %-12:c ")
+        " %-16(my/org-todo-agenda-date) %i %-12:c ")
+  (setf (alist-get 'todo org-agenda-sorting-strategy)
+        '(user-defined-up priority-down))
+  (setq org-agenda-cmp-user-defined #'my/org-todo-compare-dates)
   (define-key org-agenda-mode-map (kbd "C-c c")
               #'my/dashboard-set-org-category))
 
@@ -490,50 +523,28 @@ Orgの構文cacheを作らず、Herdrによる外部更新やOrg hookとも競�
   (when (fboundp 'evil-insert-state)
     (evil-insert-state)))
 
-(defun my/dashboard--org-date (timestamp)
-  "OrgのTIMESTAMPからYYYY-MM-DDを取り出す。"
-  (when (and timestamp
-             (string-match "[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}"
-                           timestamp))
-    (match-string 0 timestamp)))
-
 (defun my/dashboard--collect-org-todos ()
-  "今日までの未完了Org TODOを収集し、優先順に並べる。"
+  "未完了のOrg TODOを締め切りまたは予定日の順に並べる。"
   (require 'org)
   (let ((my/dashboard--collecting-org-data t)
-        (today (format-time-string "%Y-%m-%d"))
+        (today (org-today))
         records)
     (dolist (entry (my/dashboard--scan-agenda-entries))
-       (let* ((todo-state (plist-get entry :todo-state))
-              (deadline (plist-get entry :deadline))
-              (scheduled (plist-get entry :scheduled))
-              (dates (delq nil (list deadline scheduled)))
-              (date (car (sort dates #'string<))))
-         ;; Org matcherへ日時比較を任せず、未完了かつ今日以前を明示判定する。
-         (when (and todo-state
-                    (not (plist-get entry :done))
-                    date
-                    (not (string< today date)))
-           (push (list :file (plist-get entry :file)
-                       :position (plist-get entry :position)
-                       :title (plist-get entry :title)
-                       :category (plist-get entry :category)
-                       :date date
-                       :overdue (string< date today))
-                 records))))
-    ;; 期限超過を先頭にし、同じ状態なら日付が早いものを優先する。
-    (sort records
+      (when (and (plist-get entry :todo-state) (not (plist-get entry :done)))
+        (let ((stamp (or (plist-get entry :deadline) (plist-get entry :scheduled))))
+          (push (append entry
+                        (list :stamp stamp
+                              :time (and stamp (org-time-string-to-time stamp))
+                              :overdue (and stamp (< (org-time-string-to-absolute stamp) today))))
+                records))))
+    (sort (nreverse records)
           (lambda (left right)
-            (let ((left-overdue (plist-get left :overdue))
-                  (right-overdue (plist-get right :overdue))
-                  (left-date (or (plist-get left :date) today))
-                  (right-date (or (plist-get right :date) today)))
-              (if (eq left-overdue right-overdue)
-                  (string< left-date right-date)
-                left-overdue))))))
+            (let ((left-time (plist-get left :time))
+                  (right-time (plist-get right :time)))
+              (and left-time (or (not right-time) (time-less-p left-time right-time))))))))
 
 (defun my/dashboard--org-todos ()
-  "今日のOrg TODOをDashboard項目として返す。"
+  "日付順の未完了Org TODOをDashboard項目として返す。"
   (condition-case error-data
       (let* ((records
               (my/dashboard--cached
@@ -555,22 +566,23 @@ Orgの構文cacheを作らず、Herdrによる外部更新やOrg hookとも競�
                        (position (plist-get record :position))
                        (title (plist-get record :title))
                        (category (plist-get record :category))
-                       (overdue (plist-get record :overdue)))
+                       (date (my/org-todo-date-label (plist-get record :stamp) t)))
                    (my/dashboard--make-item
                     (concat
+                     (propertize (concat date " ")
+                                 'face (if (plist-get record :overdue)
+                                           'error 'my/dashboard-muted))
                      (when category
                        (propertize (format "[%s] " category)
                                    'face 'my/dashboard-category))
-                     (if overdue
-                         (concat (propertize "OVERDUE " 'face 'error) title)
-                       title))
+                     title)
                     (lambda () (my/dashboard--open-todo file position)))))
                (seq-take records todo-limit))))
         (cons (my/dashboard--make-item
                "Add task" #'my/dashboard-capture-task)
               (or items
                   (list (my/dashboard--empty-item
-                         "No tasks for today" #'my/dashboard-open-agenda)))))
+                         "No open tasks" #'org-todo-list)))))
     (error
      (list
       (my/dashboard--make-item "Add task" #'my/dashboard-capture-task)
@@ -581,7 +593,7 @@ Orgの構文cacheを作らず、Herdrによる外部更新やOrg hookとも競�
        #'my/dashboard-refresh)))))
 
 (defun my/dashboard-set-category-filter ()
-  "DashboardのToday欄をOrgカテゴリーで絞り込む。"
+  "DashboardのTasks欄をOrgカテゴリーで絞り込む。"
   (interactive)
   (let* ((all-label "All categories")
          (choice
@@ -862,26 +874,26 @@ Orgの構文cacheを作らず、Herdrによる外部更新やOrg hookとも競�
   "ウィンドウ幅に応じて本文を2カラムまたは1カラムで表示する。"
   (let* ((window-width (my/dashboard--window-width))
          (content-width (my/dashboard--content-width window-width))
-         (today-title
+         (tasks-title
           (if my/dashboard-category-filter
-              (format "Today: %s" my/dashboard-category-filter)
-            "Today"))
-         (today (cons today-title (my/dashboard--org-todos)))
+              (format "Tasks: %s" my/dashboard-category-filter)
+            "Tasks"))
+         (tasks (cons tasks-title (my/dashboard--org-todos)))
          (recent (cons "Recent files" (my/dashboard--recent-files)))
          (projects (cons "Projects" (my/dashboard--projects)))
          (plan (cons "Emacs plan" (my/dashboard--plan-items))))
     (setq-local my/dashboard--last-window-width window-width)
     (if (>= window-width my/dashboard--two-column-min-width)
         (progn
-          ;; 左: Today / Recent、右: Projects / Emacs plan。
+          ;; 左: Tasks / Recent、右: Projects / Emacs plan。
           (+dashboard-insert
            (my/dashboard--section-pair-string
-            today projects content-width))
+            tasks projects content-width))
           (+dashboard-insert
            (my/dashboard--section-pair-string
             recent plan content-width)))
       ;; 狭いterminalでは縦積みにして、横切れを防止する。
-      (dolist (section (list today projects recent plan))
+      (dolist (section (list tasks projects recent plan))
         (+dashboard-insert
          (my/dashboard--section-string
           section content-width (min 2 my/dashboard-item-count)))))))

@@ -5,6 +5,12 @@
 (require 'seq)
 (require 'subr-x)
 
+(defvar projectile-dirconfig-file)
+(declare-function projectile-add-known-project "projectile" (project-root))
+(declare-function projectile-discard-root-cache "projectile" ())
+(declare-function projectile-ignored-project-p "projectile" (project-root))
+(declare-function projectile-project-root "projectile" (&optional dir))
+
 (defface my/project-home-title
   '((t :inherit default :weight bold :height 1.7))
   "Project Homeのタイトル。")
@@ -211,6 +217,35 @@
       (switch-to-buffer buffer)
       buffer)))
 
+(defun my/project-add-directory (directory)
+  "Register DIRECTORY with Projectile, marking a plain local folder as needed."
+  (interactive (list (read-directory-name "プロジェクトに追加するフォルダ: " nil nil t)))
+  (require 'projectile)
+  (setq directory (file-name-as-directory (expand-file-name directory)))
+  (unless (file-directory-p directory)
+    (user-error "フォルダを選んでください: %s" directory))
+  (if (file-remote-p directory)
+      (projectile-add-known-project directory)
+    (setq directory (file-name-as-directory (file-truename directory)))
+    ;; A marker created outside Emacs may invalidate a cached “no project”.
+    (projectile-discard-root-cache)
+    (with-temp-buffer
+      (let* ((default-directory directory)
+             (root (projectile-project-root))
+             (marker (expand-file-name projectile-dirconfig-file directory)))
+        (when (projectile-ignored-project-p (or root directory))
+          (user-error "Projectile の登録対象外です: %s" (or root directory)))
+        (unless root
+          (condition-case nil
+              (write-region "" nil marker nil 'silent nil 'excl)
+            (file-already-exists nil))
+          (projectile-discard-root-cache)
+          (setq root (projectile-project-root)))
+        (unless root
+          (user-error "プロジェクトを認識できません: %s" directory))
+        (projectile-add-known-project root)
+        (message "プロジェクトに追加: %s" (abbreviate-file-name root))))))
+
 ;; Doomのプロジェクト切替とworkspace生成はそのまま使い、入口だけ差し替える。
 (setq +workspaces-switch-project-function #'my/project-home-open)
 
@@ -218,6 +253,7 @@
   (setq treemacs-width 28))
 
 (map! :leader
+      :desc "Add project folder" "p a" #'my/project-add-directory
       :desc "Open project home"
       "p h" #'my/project-home-open)
 

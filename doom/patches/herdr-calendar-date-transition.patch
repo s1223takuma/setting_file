@@ -1,0 +1,89 @@
+--- a/herdr-calendar/src/sync_engine.rs
++++ b/herdr-calendar/src/sync_engine.rs
+@@ -520,7 +520,7 @@
+                                 percent_encode(&moved.id),
+                             ),
+                             &mut token,
+-                            Some(&event_body(todo, due, Some(&moved.event_type))),
++                            Some(&event_patch_body(todo, due, &moved)),
+                         )?;
+                         moved
+                             .extended_properties
+@@ -545,7 +545,7 @@
+                         "PATCH",
+                         &format!("{API}/calendars/{target}/events/{}", percent_encode(id)),
+                         &mut token,
+-                        Some(&event_body(todo, due, Some(&event.event_type))),
++                        Some(&event_patch_body(todo, due, &event)),
+                     )?;
+                     updated
+                         .extended_properties
+@@ -1117,6 +1117,23 @@
+     body
+ }
+ 
++fn event_patch_body(todo: &GlobalTodo, due: NaiveDate, event: &Event) -> Value {
++    let mut body = event_body(todo, due, Some(&event.event_type));
++    for (field, previous) in [("start", Some(&event.start)), ("end", event.end.as_ref())] {
++        let Some(previous) = previous else { continue };
++        let date = &mut body[field];
++        // PATCH retains omitted fields. Clear the old date representation
++        // when a scheduled task changes between all-day and timed.
++        if date.get("dateTime").is_some() && previous.date.is_some() {
++            date["date"] = Value::Null;
++        } else if date.get("date").is_some() && previous.date_time.is_some() {
++            date["dateTime"] = Value::Null;
++            date["timeZone"] = Value::Null;
++        }
++    }
++    body
++}
++
+ fn line_from_remote(local: &GlobalTodo, event: &Event) -> String {
+     let checked = event
+         .extended_properties
+@@ -1680,6 +1697,44 @@
+     }
+ 
+     #[test]
++    fn calendar_patch_clears_old_date_fields_when_switching_to_timed() {
++        let event: Event = serde_json::from_value(json!({
++            "id": "event", "eventType": "default",
++            "start": {"date": "2026-12-06"}, "end": {"date": "2026-12-07"}
++        }))
++        .unwrap();
++        let todo = GlobalTodo::parse(0, "- [ ] [TIME:13:00-14:00] 外出 2026-12-06").unwrap();
++        let patch = event_patch_body(&todo, todo.due.unwrap(), &event);
++        assert_eq!(patch["start"].get("date"), Some(&Value::Null));
++        assert_eq!(patch["end"].get("date"), Some(&Value::Null));
++        assert_eq!(patch["start"]["dateTime"], "2026-12-06T13:00:00");
++        assert_eq!(patch["end"]["dateTime"], "2026-12-06T14:00:00");
++        assert!(
++            event_body(&todo, todo.due.unwrap(), None)["start"]
++                .get("date")
++                .is_none()
++        );
++    }
++
++    #[test]
++    fn calendar_patch_clears_old_time_fields_when_switching_to_all_day() {
++        let event: Event = serde_json::from_value(json!({
++            "id": "event", "eventType": "default",
++            "start": {"dateTime": "2026-12-06T13:00:00+09:00", "timeZone": "Asia/Tokyo"},
++            "end": {"dateTime": "2026-12-06T14:00:00+09:00", "timeZone": "Asia/Tokyo"}
++        }))
++        .unwrap();
++        let todo = GlobalTodo::parse(0, "- [ ] 外出 2026-12-06").unwrap();
++        let patch = event_patch_body(&todo, todo.due.unwrap(), &event);
++        for field in ["start", "end"] {
++            assert_eq!(patch[field].get("dateTime"), Some(&Value::Null));
++            assert_eq!(patch[field].get("timeZone"), Some(&Value::Null));
++        }
++        assert_eq!(patch["start"]["date"], "2026-12-06");
++        assert_eq!(patch["end"]["date"], "2026-12-07");
++    }
++
++    #[test]
+     fn rolls_overnight_time_ranges_into_the_next_day() {
+         let todo = GlobalTodo::parse(0, "- [ ] [TIME:23:59-00:59] 深夜作業 2026-08-28").unwrap();
+         let body = event_body(&todo, todo.due.unwrap(), None);

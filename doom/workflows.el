@@ -11,48 +11,65 @@
 (defvar my/markdown-pdf--jobs (make-hash-table :test #'equal)
   "変換中のMarkdownファイルとprocessの対応。")
 
-(defun my/markdown-pdf--display (pdf-file)
-  "PDF-FILEを右側に表示する。"
-  (when (file-exists-p pdf-file)
-    (let ((buffer (find-file-noselect pdf-file)))
+(defvar-local my/markdown-pdf--show-next nil
+  "次にPDFが生成できたときにプレビューを開く。")
+
+(defun my/markdown-pdf--display (pdf-file show)
+  "PDF-FILEを再読込し、SHOWが非nilなら右側に表示する。"
+  (let ((buffer (find-buffer-visiting pdf-file)))
+    (when buffer
       (with-current-buffer buffer
-        (revert-buffer nil t))
+        (revert-buffer nil t)))
+    (when show
       (display-buffer
-       buffer
+       (or buffer (find-file-noselect pdf-file))
        '((display-buffer-in-direction)
          (direction . right)
          (window-width . 0.48))))))
 
+(defun my/markdown-pdf--report-error (log)
+  "Report the conversion failure and where to read LOG."
+  (let ((mermaid-error
+         (and (buffer-live-p log)
+              (with-current-buffer log
+                (save-excursion
+                  (goto-char (point-min))
+                  (re-search-forward "Parse error on line" nil t))))))
+    (message "%s。ログ: %s"
+             (if mermaid-error
+                 "Mermaidの構文エラーでPDFを更新できませんでした"
+               "PDF変換に失敗しました")
+             (or (and (buffer-live-p log) (buffer-name log)) "なし"))))
+
 (defun my/markdown-pdf--finished (process _event)
   "PDF変換PROCESSの完了後にプレビューを更新する。"
-  (let ((input (process-get process 'my/markdown-pdf-input)))
+  (let ((input (process-get process 'my/markdown-pdf-input))
+        (show (process-get process 'my/markdown-pdf-show)))
     (when (and (memq (process-status process) '(exit signal))
                (eq process (gethash input my/markdown-pdf--jobs)))
       (remhash input my/markdown-pdf--jobs)
       (cond
        ((process-get process 'my/markdown-pdf-pending)
-        (my/markdown-pdf--request input))
+        (my/markdown-pdf--request input show))
        ((and (eq (process-status process) 'exit)
              (= (process-exit-status process) 0)
              (file-exists-p (process-get process 'my/markdown-pdf-output)))
-        (my/markdown-pdf--display
-         (process-get process 'my/markdown-pdf-output)))
-       (t
-        (display-warning
-         'markdown-pdf
-         (format "PDF変換に失敗しました。%s を確認してください。"
-                 (buffer-name (process-buffer process)))))))))
+        (when-let ((source (find-buffer-visiting input)))
+          (with-current-buffer source (setq my/markdown-pdf--show-next nil)))
+        (my/markdown-pdf--display (process-get process 'my/markdown-pdf-output) show))
+       (t (my/markdown-pdf--report-error (process-buffer process)))))))
 
-(defun my/markdown-pdf--request (markdown-file)
-  "MARKDOWN-FILEのPDFを非同期で生成する。連続保存は最後の状態で再実行する。"
+(defun my/markdown-pdf--request (markdown-file &optional show)
+  "MARKDOWN-FILEのPDFを非同期で生成し、SHOWが非nilなら表示する。"
   (when (and markdown-file
              (file-exists-p markdown-file)
              (not (file-remote-p markdown-file)))
-    (let* ((input (expand-file-name markdown-file))
+    (let* ((input (file-truename markdown-file))
            (running (gethash input my/markdown-pdf--jobs)))
       (cond
        (running
-        (process-put running 'my/markdown-pdf-pending t))
+        (process-put running 'my/markdown-pdf-pending t)
+        (when show (process-put running 'my/markdown-pdf-show t)))
        ((not (file-executable-p my/markdown-pdf-command))
         (display-warning
          'markdown-pdf
@@ -61,7 +78,7 @@
         (let* ((pdf-file (concat (file-name-sans-extension input) ".pdf"))
                (log-buffer
                 (get-buffer-create
-                 (format "*markdown-pdf: %s*" (file-name-nondirectory input)))))
+                 (format "*markdown-pdf: %s*" (abbreviate-file-name input)))))
           (with-current-buffer log-buffer
             (erase-buffer))
           (condition-case err
@@ -74,24 +91,41 @@
                       :sentinel #'my/markdown-pdf--finished)))
                 (process-put process 'my/markdown-pdf-input input)
                 (process-put process 'my/markdown-pdf-output pdf-file)
+                (process-put process 'my/markdown-pdf-show show)
                 (puthash input process my/markdown-pdf--jobs))
             (error
              (display-warning 'markdown-pdf (error-message-string err))))))))))
 
+(define-minor-mode my/markdown-pdf-preview-mode
+  "このMarkdownバッファを保存するたびにPDFを更新する。"
+  :lighter " PDF"
+  (if my/markdown-pdf-preview-mode
+      (add-hook 'after-save-hook #'my/markdown-pdf--on-save nil t)
+    (remove-hook 'after-save-hook #'my/markdown-pdf--on-save t)
+    (setq my/markdown-pdf--show-next nil)))
+
+(defun my/markdown-pdf--on-save ()
+  (when my/markdown-pdf-preview-mode
+    (my/markdown-pdf--request buffer-file-name my/markdown-pdf--show-next)))
+
 (defun my/markdown-pdf-build ()
-  "現在のMarkdownファイルをPDFへ変換する。"
+  "現在のMarkdownをPDFにして右側に表示し、今後の保存にも追従する。"
   (interactive)
   (unless (derived-mode-p 'markdown-mode)
     (user-error "Markdown bufferで実行してください"))
-  (my/markdown-pdf--request buffer-file-name))
+  (unless (and buffer-file-name (not (file-remote-p buffer-file-name)))
+    (user-error "ローカルのMarkdownファイルを開いてください"))
+  (when (or (buffer-modified-p) (not (file-exists-p buffer-file-name)))
+    (let ((my/markdown-pdf-preview-mode nil))
+      (save-buffer)))
+  (my/markdown-pdf-preview-mode 1)
+  (setq my/markdown-pdf--show-next t)
+  (my/markdown-pdf--request buffer-file-name t))
 
-(defun my/markdown-pdf-setup ()
-  "Markdownを開いたときと保存したときにPDFを更新する。"
-  (when (and buffer-file-name (file-exists-p buffer-file-name))
-    (my/markdown-pdf--request buffer-file-name)
-    (add-hook 'after-save-hook #'my/markdown-pdf-build nil t)))
-
-(add-hook 'markdown-mode-hook #'my/markdown-pdf-setup)
+(map! :after markdown-mode
+      :map (markdown-mode-map gfm-mode-map)
+      :localleader
+      :desc "Start PDF preview" "P" #'my/markdown-pdf-build)
 
 (defconst my/terminal-workspace-name "Terminal")
 (defconst my/terminal-workspace-buffer-name "*terminal-workspace*")

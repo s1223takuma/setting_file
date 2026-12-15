@@ -204,8 +204,10 @@ A missing formatter or invalid source must not prevent saving."
 
 ;; Personal improvements, reviewed from the growth journal.
 (load! "self-grow-observer")
+(load! "self-grow-ideas")
 (load! "self-grow-advisor")
 (load! "self-grow-builder")
+(load! "self-grow-install")
 (load! "self-grow")
 (my/self-grow-initialize)
 (map! :leader :desc "Emacs 育成ノート" "o G" #'my/self-grow-open)

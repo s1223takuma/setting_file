@@ -53,3 +53,5 @@
 ;; (unpin! pinned-package another-pinned-package)
 ;; ...Or *all* packages (NOT RECOMMENDED; will likely break things)
 ;; (unpin! t)
+(package! org-transclusion :recipe (:host github :repo "nobiot/org-transclusion") :pin "e6e638710e90198070c9b07ebdaa345a79f74706")
+(package! org-download :recipe (:host github :repo "abo-abo/org-download") :pin "c8be2611786d1d8d666b7b4f73582de1093f25ac")

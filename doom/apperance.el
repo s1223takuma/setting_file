@@ -2,7 +2,7 @@
 
 ;; 見た目の設定
 ;; 透明度
-(set-frame-parameter nil 'alpha 78)
+(set-frame-parameter nil 'alpha 75)
 (add-to-list 'default-frame-alist
              '(alpha . 95))
 ;; テーマ

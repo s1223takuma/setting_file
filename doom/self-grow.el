@@ -8,8 +8,11 @@
 (require 'self-grow-observer)
 (require 'self-grow-advisor)
 (require 'self-grow-builder)
+(require 'self-grow-install)
 (declare-function gptel-request "gptel-request")
 (declare-function evil-define-key* "evil-core")
+(declare-function org-noter "org-noter" (&optional arg))
+(declare-function org-download-enable "org-download" ())
 
 (defvar my/self-grow-journal-file
   (expand-file-name "self-grow/journal.sqlite"
@@ -20,6 +23,14 @@
 (defvar my/self-grow--asking nil)
 (defvar-local my/self-grow--context nil)
 (defconst my/self-grow--buffer "*Emacs 育成ノート*")
+(defvar my/self-grow-interests
+  '("Orgで講義と研究のノート" "PDF・LaTeX" "Pythonの実験とグラフ" "Blenderや外部アプリとの連携")
+  "Workflows to prefer when choosing new ideas for this Emacs.")
+
+(defun my/self-grow--archive-old-pending (db)
+  "Move an unreviewed shortcut suggestion into the journal's history."
+  (sqlite-execute db "UPDATE proposals SET status='archived'
+                      WHERE status='pending' AND id LIKE 'shortcut:%'"))
 
 (defun my/self-grow--db ()
   "Open the journal only when needed."
@@ -45,6 +56,7 @@
                                     (id INTEGER PRIMARY KEY, question TEXT, answer TEXT)")
                 (sqlite-execute db "CREATE TABLE IF NOT EXISTS preferences
                                     (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)")
+                (my/self-grow--archive-old-pending db)
                 (setq my/self-grow--connection db))
             (unless my/self-grow--connection (sqlite-close db)))))))
 
@@ -83,22 +95,16 @@
   (call-interactively #'self-grow-observer-clear)
   (my/self-grow--refresh))
 
-(defun my/self-grow--try-shortcut (proposal)
-  (when (and (my/self-grow-bind-command (plist-get proposal :command))
-             (eq (plist-get proposal :source) 'local))
-    (sqlite-execute (my/self-grow--db)
-                    "UPDATE proposals SET status='accepted',feedback=? WHERE id=? AND status='pending'"
-                    (vector "提案からキー設定を適用" (plist-get proposal :id)))
-    (my/self-grow--refresh)))
-
 (defun my/self-grow--suggest (&optional ai quiet)
   (if my/self-grow--request
       (unless quiet (message "改善提案を待っています"))
     (let* ((entries (my/self-grow--proposals))
-           (pending (seq-find (lambda (p) (eq (plist-get p :status) 'pending)) entries)))
+           (pending (seq-find (lambda (p) (eq (plist-get p :status) 'pending)) entries))
+           (latest-idea (seq-find (lambda (p) (string-prefix-p "feature:" (plist-get p :id)))
+                                  entries)))
       (cond
        (pending (unless quiet (message "育成ノートに未確認の提案があります")))
-       ((and quiet entries (< (- (float-time) (plist-get (car entries) :created)) 86400)) nil)
+       ((and quiet latest-idea (< (- (float-time) (plist-get latest-idea :created)) 86400)) nil)
        (t
         (let ((observations (self-grow-observer-top 24)))
           (setq my/self-grow--request t)
@@ -111,9 +117,9 @@
                   ((and proposal (my/self-grow--remember proposal))
                    (message "Emacs 育成ノートに提案があります: %s  (SPC o G)" (plist-get proposal :title)))
                   ((not quiet)
-                   (message "新しい提案はまだありません。観測をオンにして、同じ操作を何度か使ってみてください")))
+                   (message "候補集に未確認の新しい案はありません")))
                  (my/self-grow--refresh))
-               ai)
+               ai (or my/self-grow--context (my/self-grow--inspect)))
             (error (setq my/self-grow--request nil)
                    (signal (car err) (cdr err))))))))))
 
@@ -128,7 +134,7 @@
   (my/self-grow--refresh))
 
 (defun my/self-grow--on-idle ()
-  (when (and (bound-and-true-p self-grow-observer-mode) (not (active-minibuffer-window)))
+  (when (and (file-exists-p my/self-grow-journal-file) (not (active-minibuffer-window)))
     (condition-case err (my/self-grow--suggest (my/self-grow--auto-ai-p) t)
       (error (message "育成ノート: %s" (error-message-string err))))))
 
@@ -136,7 +142,7 @@
   "Describe the environment without reading editing contents."
   (let ((commands '(my/project-home-open my/notebook-open my/notebook-console my/herdr-calendar
                     my/open-web-in-emacs my/markdown-pdf-build org-agenda magit-status)))
-    (list :emacs emacs-version :mode major-mode
+    (list :emacs emacs-version :mode major-mode :interests my/self-grow-interests
           :minor-modes (seq-filter (lambda (mode) (and (boundp mode) (symbol-value mode)))
                                    '(evil-local-mode flycheck-mode eglot-managed-mode lsp-mode
                                      gptel-mode code-cells-mode my/notebook-mode org-indent-mode))
@@ -191,6 +197,76 @@
   (insert-text-button label 'follow-link t 'action (lambda (_) (funcall function)))
   (insert "   "))
 
+(defun my/self-grow--enable-org-download ()
+  (require 'dnd)
+  (make-local-variable 'dnd-protocol-alist)
+  (require 'org-download)
+  (org-download-enable))
+
+(defun my/self-grow--proposal-action-button (proposal)
+  (let ((id (plist-get proposal :id)))
+    (cond
+     ((equal id "feature:reading-notes")
+      (my/self-grow--button "PDFを選んで試す" #'my/self-grow--try-pdf-notes))
+     ((my/self-grow-install-available-p id)
+      (my/self-grow--button
+       "導入を任せる"
+       (lambda ()
+         (my/self-grow-install
+          (my/self-grow-ideas-entry id)
+          (lambda ()
+            (when (equal id "feature:org-download")
+              (add-hook 'org-mode-hook #'my/self-grow--enable-org-download)
+              (dolist (buffer (buffer-list))
+                (with-current-buffer buffer
+                  (when (derived-mode-p 'org-mode)
+                    (my/self-grow--enable-org-download)))))
+            (sqlite-execute (my/self-grow--db) "UPDATE proposals SET status='installed' WHERE id=?"
+                            (vector id))
+            (my/self-grow--refresh)))))))))
+
+(defun my/self-grow--try-pdf-notes ()
+  "Open a user-selected PDF and start the installed Org-noter."
+  (unless (require 'org-noter nil t)
+    (user-error "Org-noterのライブラリを読み込めません"))
+  (let ((pdf (read-file-name "ノートを取りたいPDF: " nil nil t nil
+                             (lambda (path)
+                               (or (file-directory-p path)
+                                   (string-equal-ignore-case
+                                    (or (file-name-extension path) "") "pdf"))))))
+    (unless (and (file-regular-p pdf) (file-readable-p pdf)
+                 (string-equal-ignore-case (or (file-name-extension pdf) "") "pdf"))
+      (user-error "読めるPDFを選んでください"))
+    (find-file pdf)
+    (call-interactively #'org-noter)))
+
+(defun my/self-grow--render-proposal (proposal)
+  (let* ((idea (my/self-grow-ideas-entry (plist-get proposal :id)))
+         (url (plist-get idea :url)))
+    (insert (propertize (plist-get proposal :title) 'face 'bold)
+            (pcase (plist-get idea :kind)
+              ('plugin "  [新しいプラグイン]")
+              ('build "  [改造案]")
+              ('experiment "  [今すぐ試せる]")
+              (_ ""))
+            (if (eq (plist-get proposal :source) 'ai) "  [AIの補足つき]" "")
+            "\n" (plist-get proposal :reason)
+            "\n\n" (propertize "まず試すこと\n" 'face 'bold)
+            (plist-get proposal :action) "\n\n")
+    (when url
+      (my/self-grow--button "公式の説明を開く" (lambda () (browse-url url))))
+    (my/self-grow--proposal-action-button proposal)
+    (my/self-grow--button
+     "試し方をコピー"
+     (lambda ()
+       (kill-new (string-join (delq nil (list (plist-get proposal :title)
+                                             (plist-get proposal :action)
+                                             url))
+                             "\n"))
+       (message "試し方をコピーしました")))
+    (my/self-grow--button "試したい" (lambda () (my/self-grow--decide proposal 'accepted)))
+    (my/self-grow--button "見送り" (lambda () (my/self-grow--decide proposal 'declined)))))
+
 (define-derived-mode my/self-grow-mode special-mode "育成ノート"
   "Review proposals and discuss the current Emacs environment."
   (setq-local truncate-lines nil)
@@ -213,34 +289,26 @@
          (chats (sqlite-select (my/self-grow--db) "SELECT question,answer FROM chats ORDER BY id DESC LIMIT 5"))
          (observations (self-grow-observer-top 5)))
     (erase-buffer)
-    (insert (propertize "Emacs 育成ノート\n" 'face 'bold)
+    (insert (propertize "Emacs 育成ノート\n\n" 'face 'bold)
+            (propertize "新しい機能・改造案\n" 'face 'bold))
+    (if pending
+        (my/self-grow--render-proposal pending)
+      (insert "候補集から、今の作業に合いそうな案を休憩中に1日最大1件届けます。\n")
+      (my/self-grow--button "次の案を見る"
+                            (lambda () (my/self-grow--suggest (my/self-grow--auto-ai-p)))))
+    (insert "\n\n"
             (format "観測 %s  ·  作業モード %s\n"
                     (if self-grow-observer-mode "オン" "オフ")
                     (plist-get my/self-grow--context :mode)))
     (my/self-grow--button (if self-grow-observer-mode "観測を止める" "観測を始める")
                          (lambda () (self-grow-observer-mode (if self-grow-observer-mode -1 1))
                            (my/self-grow--refresh)))
-    (my/self-grow--button (if (my/self-grow--auto-ai-p) "自動AI提案をオフにする" "自動AI提案をオンにする")
+    (my/self-grow--button (if (my/self-grow--auto-ai-p) "提案のAI補足をオフ" "提案のAI補足をオン")
                           #'my/self-grow--toggle-auto-ai)
     (my/self-grow--button "環境について相談" #'my/self-grow--ask)
     (insert "\n観測はコマンド・モードごとの回数を端末に記録します。"
-            "\nAI提案は操作回数・過去の判断と感想をgptelに渡します。自動提案は1日最大1件です。"
-            "\n環境相談には上記と現在のモード・機能・キー設定、直近3件の相談も使います。\n\n")
-    (insert (propertize "改善提案\n" 'face 'bold))
-    (if pending
-        (progn
-          (insert (format "%s  [%s]\n%s\n%s\n"
-                          (plist-get pending :title) (if (eq (plist-get pending :source) 'ai) "AI" "ローカル")
-                          (plist-get pending :reason) (plist-get pending :action)))
-          (my/self-grow--button "採用を記録" (lambda () (my/self-grow--decide pending 'accepted)))
-          (my/self-grow--button "見送り" (lambda () (my/self-grow--decide pending 'declined)))
-          (when (commandp (plist-get pending :command))
-            (my/self-grow--button "この操作のキー設定を試す"
-                                 (lambda () (my/self-grow--try-shortcut pending)))))
-      (insert "よく使う操作が見つかると、休憩中にここに提案が届きます。\n")
-      (my/self-grow--button "操作から提案" #'my/self-grow--suggest)
-      (my/self-grow--button "AIに提案を頼む" (lambda () (my/self-grow--suggest t))))
-    (insert "\n\n")
+            "\nAIの補足には案・モード・関心・過去の判断と感想をgptelに渡します。"
+            "\n環境相談では操作回数・キー設定・直近3件の相談も使います。\n\n")
     (insert (propertize "最近の操作\n" 'face 'bold))
     (if observations
         (progn
@@ -257,8 +325,16 @@
     (when history
       (insert (propertize "最近の判断\n" 'face 'bold))
       (dolist (p (seq-take history 10))
-        (insert (format "%s  %s  %s\n" (if (eq (plist-get p :status) 'accepted) "採用" "見送り")
-                        (plist-get p :title) (plist-get p :feedback))))
+        (insert (format "%s  %s  %s" (pcase (plist-get p :status)
+                                          ('accepted "試したい")
+                                          ('installed "導入済み")
+                                          ('archived "旧形式")
+                                          (_ "見送り"))
+                        (plist-get p :title) (plist-get p :feedback)))
+        (when (eq (plist-get p :status) 'accepted)
+          (insert "  ")
+          (my/self-grow--proposal-action-button p))
+        (insert "\n"))
       (insert "\n"))
     (when chats
       (insert (propertize "最近の相談\n" 'face 'bold))
@@ -277,6 +353,10 @@
 (defun my/self-grow-initialize ()
   (self-grow-observer-initialize)
   (my/self-grow-builder-initialize)
+  (when (locate-library "org-download")
+    (add-hook 'org-mode-hook #'my/self-grow--enable-org-download))
+  (when my/self-grow--connection
+    (my/self-grow--archive-old-pending my/self-grow--connection))
   (when (timerp my/self-grow--timer) (cancel-timer my/self-grow--timer))
   (unless noninteractive
     (setq my/self-grow--timer (run-with-idle-timer 90 t #'my/self-grow--on-idle))))
